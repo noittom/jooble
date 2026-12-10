@@ -8,7 +8,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
-import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -34,41 +33,44 @@ public class PollStore {
     private static final Logger log = LoggerFactory.getLogger(PollStore.class);
     private final Map<String, Poll> polls = new LinkedHashMap<>();
     private final JsonMapper mapper = JsonMapper.builder().build();
-    private final Path file;
+    private final Path directory;
     private final FileChannel lockChannel;
     private final FileLock processLock;
     private String nextId = "aaaa";
     private static final String ZONE = "Europe/Zurich";
-    private long generation;
-    private long savedGeneration;
+    private final Set<String> dirtyPolls = new LinkedHashSet<>();
 
-    public PollStore(@Value("${jooble.file}") String location) throws IOException {
-        file = Path.of(location).toAbsolutePath().normalize();
-        Files.createDirectories(file.getParent());
-        lockChannel = FileChannel.open(file.resolveSibling(file.getFileName() + ".lock"),
+    public PollStore(@Value("${jooble.data-dir}") String location) throws IOException {
+        directory = Path.of(location).toAbsolutePath().normalize();
+        Files.createDirectories(directory);
+        lockChannel = FileChannel.open(directory.resolve(".jooble.lock"),
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
         processLock = lockChannel.tryLock();
         if (processLock == null) {
             lockChannel.close();
-            throw new IOException("The data file is already used by another instance: " + file);
+            throw new IOException("The data directory is already used by another instance: " + directory);
         }
-        try {
-            if (Files.exists(file)) {
-                List<Poll> loaded = mapper.readValue(Files.readString(file), new TypeReference<List<Poll>>() {});
-                for (Poll p : loaded) {
-                    if (p.id() == null || p.votes() == null || p.slots() == null || polls.containsKey(p.id()))
-                        throw new IOException("Invalid poll file: " + file);
-                    polls.put(p.id(), new Poll(p.id(), p.title(), p.description(), ZONE,
-                            List.copyOf(p.slots()), new LinkedHashMap<>(p.votes()), p.createdAt()));
-                    if (!ZONE.equals(p.zone())) generation++;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory, "*.json")) {
+            for (Path file : files) {
+                if (file.getFileName().toString().equals("polls.json")) {
+                    log.warn("Ignoring legacy polls.json; automatic migration is disabled");
+                    continue;
                 }
+                Poll p = mapper.readValue(Files.readString(file), Poll.class);
+                if (p.id() == null || !p.id().matches("[a-zA-Z0-9-]+")
+                        || !file.getFileName().toString().equals(p.id() + ".json")
+                        || p.votes() == null || p.slots() == null || polls.containsKey(p.id()))
+                    throw new IOException("Invalid poll file: " + file);
+                polls.put(p.id(), new Poll(p.id(), p.title(), p.description(), ZONE,
+                        List.copyOf(p.slots()), new LinkedHashMap<>(p.votes()), p.createdAt()));
+                if (!ZONE.equals(p.zone())) dirtyPolls.add(p.id());
             }
         } catch (Exception ex) {
             processLock.release();
             lockChannel.close();
-            throw new IOException("Cannot load polls. Original file preserved: " + file, ex);
+            throw new IOException("Cannot load polls. Original files preserved in: " + directory, ex);
         }
-        log.info("Loaded {} polls. File: {}", polls.size(), file);
+        log.info("Loaded {} polls. Directory: {}", polls.size(), directory);
     }
 
     public synchronized Poll create(CreatePoll request) {
@@ -103,7 +105,7 @@ public class PollStore {
         String id = allocateId();
         Poll poll = new Poll(id, title, description, ZONE, List.copyOf(request.slots()), new LinkedHashMap<>(), Instant.now().toString());
         polls.put(id, poll);
-        generation++;
+        dirtyPolls.add(id);
         return snapshot(poll);
     }
 
@@ -131,7 +133,7 @@ public class PollStore {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "This name has a newer response. Review the saved response before submitting again.");
         poll.votes().put(key, new Vote(name, List.copyOf(request.answers()), current + 1));
-        generation++;
+        dirtyPolls.add(id);
         return snapshot(poll);
     }
 
@@ -179,19 +181,29 @@ public class PollStore {
     }
 
     private void save() throws IOException {
-        if (generation == savedGeneration) return;
-        Path temp = file.resolveSibling(file.getFileName() + ".tmp");
-        byte[] bytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(new ArrayList<>(polls.values()));
-        try (FileChannel output = FileChannel.open(temp, StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-            var buffer = java.nio.ByteBuffer.wrap(bytes);
-            while (buffer.hasRemaining()) output.write(buffer);
-            output.force(true);
+        IOException failures = null;
+        Iterator<String> pending = dirtyPolls.iterator();
+        while (pending.hasNext()) {
+            String id = pending.next();
+            try {
+                Path file = directory.resolve(id + ".json");
+                Path temp = directory.resolve(id + ".json.tmp");
+                byte[] bytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(polls.get(id));
+                try (FileChannel output = FileChannel.open(temp, StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                    var buffer = java.nio.ByteBuffer.wrap(bytes);
+                    while (buffer.hasRemaining()) output.write(buffer);
+                    output.force(true);
+                }
+                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                pending.remove();
+                log.info("Saved poll {}", id);
+            } catch (Exception ex) {
+                if (failures == null) failures = new IOException("Some polls could not be saved");
+                failures.addSuppressed(new IOException("Cannot save poll " + id, ex));
+            }
         }
-        // If atomic replacement is unsupported, the existing file is preserved.
-        Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        savedGeneration = generation;
-        log.info("Saved {} polls", polls.size());
+        if (failures != null) throw failures;
     }
 
     @PreDestroy
