@@ -1,30 +1,25 @@
-# Joodle
+# Jooble
 
-Простой опрос дат и времени на Spring Boot. Java 21+, Maven 3.9+.
+A simple meeting poll built with Spring Boot. Requires Java 21+ and Maven 3.9+.
 
-## Сборка и запуск
+Run:
+
+```powershell
+mvn spring-boot:run
+```
+
+Or build and run the JAR:
 
 ```powershell
 mvn package -DskipTests
-java -jar target/joodle-1.0.0.jar
+java -jar target/jooble-1.0.0.jar
 ```
 
-Откройте http://localhost:8080. Для коллег используйте имя или IP сервера вместо localhost. Создайте опрос, добавьте даты и интервалы, скопируйте ссылку. Отдельный сервер приложений и служба Windows не нужны. Тестов в проекте нет.
+Open http://localhost:8080. Click dates in the two monthly calendars to add day columns, then drag to select times from 08:00 to 20:00 in 30-minute steps. All times use **Europe/Zurich**. Share the poll link; participants enter their name in the table and click **Yes / No / Maybe**. Stacked glass charts show vote counts for each option. The interface uses a soft, hand-drawn style. Links start with four lowercase letters and grow when all combinations are used. Existing links remain valid.
 
-Параметры можно передавать при запуске:
+Polls live in memory, protected by a lock. Changes are saved every minute and on graceful shutdown (**Ctrl+C**) to `./data/polls.json`, then loaded on restart. Forced termination can lose unsaved changes. One process per data file. Conflicting responses for the same name return HTTP 409 and refresh the saved response. Anyone with the link can edit a response by entering its name.
 
-```powershell
-java -jar target/joodle-1.0.0.jar --server.port=8090 --joodle.file=C:/joodle-data/polls.json
-```
+Optional settings: `--server.port=8090 --jooble.file=C:/jooble-data/polls.json`. No database, Windows service or tests.
 
-## Данные и одновременная работа
 
-Все опросы и ответы находятся в памяти. Общий монитор защищает изменения, получение снимков и сохранение. Раз в 60 секунд после предыдущего сохранения (первый раз через минуту после запуска) приложение записывает изменённые данные в `./data/polls.json`. Данные загружаются при старте. Путь по умолчанию считается от рабочей папки процесса.
-
-Запись идёт через временный файл, принудительный сброс на диск и атомарную замену. Если файловая система не поддерживает атомарную замену, сохранение завершается ошибкой с записью в лог. Старый файл остаётся нетронутым. Блокировка соседнего `.lock` файла запрещает двум экземплярам использовать один файл данных. При повреждённом JSON запуск прерывается, исходный файл не перезаписывается.
-
-Для штатного завершения нажмите **Ctrl+C** и дождитесь окончания процесса: приложение перестанет принимать запросы, завершит активные и сохранит изменения. При принудительном убийстве процесса, отключении питания или сбое ОС финальное сохранение невозможно: изменения после последнего успешного сохранения будут потеряны. Ошибки записи видны в консоли.
-
-Имена сравниваются без учёта регистра, с нормализацией Unicode и пробелов. Клиент отправляет версию показанного ответа. Из двух записей одного имени с одной исходной версией принимается первая; вторая получает HTTP 409, после чего страница загружает актуальную таблицу и сохранённый ответ участника. Последовательное редактирование разрешено любому, кто знает ссылку и имя. Паролей и учётных записей нет.
-
-Один вариант — начало и окончание с датой, в явно указанном часовом поясе опроса. Интерфейс позволяет добавить один интервал сразу для диапазона дат и повторить добавление для других часов. До 100 вариантов на опрос.
+`/admin` lists all polls, creation times in Zurich, and participant counts (newest first). Older polls without a timestamp show Unknown. This page has no authentication.
